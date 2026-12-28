@@ -9,7 +9,8 @@ from tkinter import ttk
 import win32clipboard as clipboard
 from PIL import Image, ImageDraw, ImageTk
 
-from . import APP_BUILD, APP_VERSION
+from . import APP_BUILD, APP_NAME, APP_SUBTITLE, APP_VERSION
+from .paths import resource_path
 
 
 # Design Tokens (Modern Windows 11 Light Palette)
@@ -367,9 +368,9 @@ class ScrollBody(tk.Frame):
 
 
 def open_help_dialog(app):
-    """Clear shortcut cheat-sheet and troubleshooting dialog."""
+    """Clear shortcut cheat-sheet, data location and about dialog."""
     win = tk.Toplevel(app.root)
-    win.title("快捷键与使用说明")
+    win.title(f"{APP_NAME} · 快捷键与关于")
     win.configure(bg=PAPER)
     scale = min(app.root.winfo_fpixels("1i") / 96, 1.4)
     px = lambda n: round(n * scale)
@@ -383,7 +384,7 @@ def open_help_dialog(app):
     act.pack(fill="x", padx=px(20), pady=px(12))
     tk.Label(
         act,
-        text=f"版本 v{APP_VERSION} ({APP_BUILD}) · 全程本机处理，不上传聊天数据",
+        text=f"{APP_NAME} v{APP_VERSION} ({APP_BUILD}) · {APP_SUBTITLE}",
         bg=PAPER,
         fg=MUTED,
         font=(FONT, -px(11)),
@@ -429,6 +430,33 @@ def open_help_dialog(app):
             inner, text=desc, bg=SURFACE, fg=MUTED, font=(FONT, -px(11)), wraplength=px(490), justify="left", anchor="w"
         ).pack(fill="x", pady=(px(4), 0))
 
+    about = tk.Frame(body, bg=SKY, highlightthickness=1, highlightbackground=SKY_BORDER)
+    about.pack(fill="x", pady=(px(4), 0))
+    about_inner = tk.Frame(about, bg=SKY)
+    about_inner.pack(fill="x", padx=px(12), pady=px(8))
+    data_home = str(getattr(getattr(app, "service", None), "home", ""))
+    tk.Label(
+        about_inner,
+        text=f"关于 {APP_NAME}：独立本地工具，非腾讯/企业微信官方软件；全程本机处理，不上传聊天数据。",
+        bg=SKY,
+        fg=SUB_INK,
+        font=(FONT, -px(11)),
+        wraplength=px(490),
+        justify="left",
+        anchor="w",
+    ).pack(fill="x")
+    if data_home:
+        tk.Label(
+            about_inner,
+            text=f"当前数据目录：{data_home}",
+            bg=SKY,
+            fg=MUTED,
+            font=(FONT, -px(10)),
+            wraplength=px(490),
+            justify="left",
+            anchor="w",
+        ).pack(fill="x", pady=(px(3), 0))
+
     tips = (
         "常见提示：① 不支持在「转发消息详情」子窗口直接导出，请回到原会话悬停卡片；"
         "② 如企业微信以管理员权限运行，请以相同权限启动本工具。"
@@ -446,7 +474,7 @@ def open_help_dialog(app):
 def build(app):
     root = app.root
     isolated = os.environ.get("WECOM_DISABLE_HOTKEYS") == "1"
-    root.title(f"企业微信聊天记录导出 · v{APP_VERSION}")
+    root.title(f"{APP_NAME} · v{APP_VERSION}")
     root.configure(bg=CANVAS)
     scale = min(root.winfo_fpixels("1i") / 96, 1.5)
     px = lambda n: round(n * scale)
@@ -457,8 +485,7 @@ def build(app):
     win_h = min(px(620), root.winfo_screenheight() - 80)
     root.minsize(min(px(660), root.winfo_screenwidth() - 60), min(px(520), root.winfo_screenheight() - 80))
 
-    assets = Path(__file__).resolve().parent
-    icon = assets.parent / "tool-icon.ico"
+    icon = resource_path("tool-icon.ico")
     if icon.exists():
         root.iconbitmap(default=str(icon))
 
@@ -493,7 +520,7 @@ def build(app):
     header.pack(fill="x")
     tk.Frame(header_wrap, bg=SKY_BORDER, height=1).pack(fill="x")
 
-    art = assets / "nap.png"
+    art = resource_path("wecom_bulk", "nap.png")
     if art.exists():
         with Image.open(art) as original:
             original.thumbnail((px(126), px(88)), Image.Resampling.LANCZOS)
@@ -507,7 +534,7 @@ def build(app):
     intro.pack(side="left", fill="x", expand=True, padx=(px(24), px(12)), pady=px(14))
     title_row = tk.Frame(intro, bg=SKY)
     title_row.pack(fill="x")
-    label(title_row, "企业微信聊天记录导出", 20, INK, bold=True).pack(side="left")
+    label(title_row, APP_NAME, 20, INK, bold=True).pack(side="left")
 
     ver_box, _ = pill_badge(title_row, f"v{APP_VERSION}", fg=BLUE, bg=PAPER, px=px, bold=True)
     ver_box.pack(side="left", padx=(px(10), 0), pady=(px(2), 0))
@@ -527,7 +554,7 @@ def build(app):
 
     label(
         intro,
-        "整卡结构化解析正文、时间、嵌套关系与原文件；全程本地处理，正文不经 OCR。",
+        "企业微信聊天资料导出与本地管理工具 · 全程本地处理，正文不经 OCR。",
         12,
         SUB_INK,
         wraplength=px(500),

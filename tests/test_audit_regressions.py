@@ -313,7 +313,7 @@ class DesktopUILayoutRegressionTests(unittest.TestCase):
 
                     # 5. HelpDialog & Toast notification render without error
                     application.open_help()
-                    help_wins = [w for w in root.winfo_children() if isinstance(w, tk.Toplevel) and w.title() == "快捷键与使用说明"]
+                    help_wins = [w for w in root.winfo_children() if isinstance(w, tk.Toplevel) and "WeCom Desk" in w.title() and "快捷键与关于" in w.title()]
                     self.assertEqual(len(help_wins), 1)
                     help_wins[0].grab_release()
                     help_wins[0].destroy()

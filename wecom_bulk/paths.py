@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+import sys
 import tempfile
 
 
@@ -48,3 +49,35 @@ def debug_dir(home: Path | None = None) -> Path:
     base = (Path(home) if home else default_home()) / "state" / "debug"
     base.mkdir(parents=True, exist_ok=True)
     return base
+
+
+def resource_root() -> Path:
+    """Return the root directory containing bundled assets in source or PyInstaller onedir mode."""
+    if getattr(sys, "frozen", False):
+        meipass = getattr(sys, "_MEIPASS", None)
+        if meipass:
+            return Path(meipass)
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parent.parent
+
+
+def resource_path(*parts: str, must_exist: bool = False) -> Path:
+    """Resolve a bundled resource path cleanly for both source runs and PyInstaller onedir builds."""
+    candidates: list[Path] = []
+    if getattr(sys, "frozen", False):
+        meipass = getattr(sys, "_MEIPASS", None)
+        if meipass:
+            candidates.append(Path(meipass).joinpath(*parts))
+        candidates.append(Path(sys.executable).resolve().parent.joinpath(*parts))
+    else:
+        candidates.append(Path(__file__).resolve().parent.parent.joinpath(*parts))
+
+    for candidate in candidates:
+        if candidate.exists():
+            return candidate
+    if must_exist:
+        searched = " / ".join(str(p) for p in candidates)
+        raise FileNotFoundError(
+            f"缺少程序运行必需资源：{'/'.join(parts)}（已检查：{searched}）。请确认程序目录完整或重新安装 WeCom Desk。"
+        )
+    return candidates[0]

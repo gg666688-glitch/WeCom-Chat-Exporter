@@ -3,7 +3,13 @@ import ctypes
 import os
 import sys
 
+from . import APP_APP_ID, APP_NAME
+
 ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
+try:
+    ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(APP_APP_ID)
+except Exception:
+    pass
 
 
 def _parse_args(argv=None):
@@ -18,8 +24,8 @@ def _parse_args(argv=None):
     return args
 
 
-if __name__ == "__main__":
-    _parse_args(sys.argv[1:])
+def main(argv=None):
+    _parse_args(argv if argv is not None else sys.argv[1:])
     try:
         from .app import run
         run()
@@ -29,5 +35,14 @@ if __name__ == "__main__":
         path = default_home() / "state"
         path.mkdir(parents=True, exist_ok=True)
         (path / "startup-error.log").write_text(traceback.format_exc(), encoding="utf-8")
-        ctypes.windll.user32.MessageBoxW(None, str(exc) + "\n详见 " + str(path / "startup-error.log"), "批量导出工具启动失败", 0x10)
+        ctypes.windll.user32.MessageBoxW(
+            None,
+            str(exc) + "\n详见 " + str(path / "startup-error.log"),
+            f"{APP_NAME} 启动失败",
+            0x10,
+        )
         raise
+
+
+if __name__ == "__main__":
+    main()

@@ -14,7 +14,7 @@ from tkinter import filedialog, messagebox
 import win32clipboard as clipboard
 
 from wecom_export.ocr import LocalOCR
-from . import APP_BUILD, APP_VERSION, ordinary, ui
+from . import APP_BUILD, APP_NAME, APP_VERSION, ordinary, ui
 from .acquire import AcquisitionError, Freshness, hover_copy, read_card, target_now
 from .control import Cancelled
 from .native_dialogs import ask_directory
@@ -163,7 +163,7 @@ class Application:
         self.log.see("end")
         self.log.configure(state="disabled")
 
-    def notify_in_background(self, text: str, level: str = "info", title: str = "聊天记录导出"):
+    def notify_in_background(self, text: str, level: str = "info", title: str = APP_NAME):
         """Show modern Toast-style hotkey feedback without stealing focus from WeCom."""
         import win32con
         import win32gui
@@ -637,15 +637,21 @@ def run():
     suffix = hashlib.sha256(os.environ["WECOM_EXPORTER_HOME"].encode()).hexdigest()[:8] if "WECOM_EXPORTER_HOME" in os.environ else ""
     mutex = kernel.CreateMutexW(None, False, "Local\\WeComBulkExporter" + suffix)
     exists = ctypes.get_last_error() == 183
+    running_marker = None
     root = tk.Tk()
     try:
         if exists:
             root.withdraw()
-            messagebox.showinfo("工具已启动", "批量导出工具已经运行，请直接使用快捷键。")
+            messagebox.showinfo(f"{APP_NAME} 已启动", f"{APP_NAME} 已经在运行中，请直接使用快捷键。")
             return
+        # Fixed non-exclusive marker mutex so Inno Setup detects any running instance,
+        # including instances started with a custom WECOM_EXPORTER_HOME hash suffix.
+        running_marker = kernel.CreateMutexW(None, False, "Local\\WeComDeskRunning")
         Application(root)
         root.mainloop()
     finally:
         kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+        if running_marker:
+            kernel.CloseHandle(running_marker)
         if mutex:
             kernel.CloseHandle(mutex)

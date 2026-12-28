@@ -8,6 +8,17 @@ import tempfile
 import threading
 
 
+def _ocr_script_path() -> Path:
+    try:
+        from wecom_bulk.paths import resource_path
+        return resource_path("wecom_export", "ocr.ps1", must_exist=True)
+    except ImportError:
+        script = Path(__file__).with_suffix(".ps1")
+        if not script.is_file():
+            raise FileNotFoundError(f"缺少本地 OCR 脚本：{script}")
+        return script
+
+
 class LocalOCR:
     def __init__(self, temp_root: str | Path | None = None):
         if temp_root is not None:
@@ -20,9 +31,13 @@ class LocalOCR:
         self.folder = Path(self.temp.name)
         self.counter = 0
         self._lock = threading.Lock()
+        ps_exe = Path(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe")
+        if not ps_exe.is_file():
+            raise FileNotFoundError(f"未找到 Windows PowerShell：{ps_exe}")
+        script_path = _ocr_script_path()
         self.proc = subprocess.Popen([
-            r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe", "-NoProfile",
-            "-File", str(Path(__file__).with_suffix(".ps1")), "-Server"],
+            str(ps_exe), "-NoProfile",
+            "-File", str(script_path), "-Server"],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             text=True, encoding="utf-8", creationflags=subprocess.CREATE_NO_WINDOW)
         self.responses = queue.Queue()

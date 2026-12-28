@@ -64,7 +64,7 @@ AI阅读入口.md
 # Build & packaging artifacts
 build/
 dist/
-*.spec
+/*.spec
 *.egg-info/
 
 # Tooling & OS metadata
