@@ -110,14 +110,33 @@ class Application:
         self.fresh = Freshness(clipboard.GetClipboardSequenceNumber())
         self.job = self.service.last_job()
         self.range_state = None
+        self.account_resolution = None
+        self._scan_seq = 0
+        self._scanning_accounts = False
+        self._range_resolving = False
+        self._poll_after_id = None
+        self._active_result_dialogs: list = []
         self._ocr = None
         self._ocr_lock = threading.Lock()
         ui.build(self)
         root.protocol("WM_DELETE_WINDOW", self.close)
+        root.bind("<Destroy>", self._on_root_destroy, add="+")
         self.hotkeys = Hotkeys(self.events)
         self.note(f"已启动 v{APP_VERSION} ({APP_BUILD}) · 数据目录 {self.service.home}")
         self.update_summary()
-        root.after(60, self.poll)
+        self._start_account_scan(auto_bind=True, log_event=True)
+        threading.Thread(target=self.service.prune_state, daemon=True).start()
+        self._poll_after_id = root.after(60, self.poll)
+
+    def _on_root_destroy(self, event):
+        if event.widget is not self.root:
+            return
+        if self._poll_after_id is not None:
+            try:
+                self.root.after_cancel(self._poll_after_id)
+            except tk.TclError:
+                pass
+            self._poll_after_id = None
 
     def _get_ocr(self) -> LocalOCR:
         """Lazily initialize and reuse a persistent LocalOCR worker to eliminate cold-start lag."""
@@ -150,6 +169,12 @@ class Application:
 
         path = self.service.state / "operation.log"
         try:
+            if path.is_file() and path.stat().st_size > 2 * 1024 * 1024:
+                rotated = path.with_name("operation.log.1")
+                try:
+                    path.replace(rotated)
+                except OSError:
+                    pass
             with path.open("a", encoding="utf8") as stream:
                 stream.write(datetime.now().astimezone().isoformat() + " " + text + "\n")
         except OSError:
@@ -195,7 +220,10 @@ class Application:
 
         notice.update_idletasks()
         width, height = notice.winfo_reqwidth(), notice.winfo_reqheight()
-        notice.geometry(f"+{notice.winfo_screenwidth() - width - 24}+{notice.winfo_screenheight() - height - 72}")
+        ml, mt, mr, mb = ui.monitor_work_area(self.root)
+        nx = max(ml + 12, mr - width - 24)
+        ny = max(mt + 12, mb - height - 24)
+        notice.geometry(f"+{nx}+{ny}")
         notice.attributes("-topmost", True)
         hwnd = notice.winfo_id()
         win32gui.SetWindowPos(
@@ -209,16 +237,105 @@ class Application:
         )
         notice.after(5500, lambda: notice.destroy() if notice.winfo_exists() else None)
 
+    def _start_account_scan(self, *, auto_bind: bool = False, log_event: bool = False):
+        """Scan local WeCom accounts on a background thread so the desktop UI never freezes."""
+        self._scan_seq += 1
+        seq = self._scan_seq
+        self._scanning_accounts = True
+        self._sync_ordinary_badge()
+
+        def worker():
+            try:
+                res = self.service.resolve_ordinary_account(auto_bind=auto_bind)
+            except Exception:
+                res = None
+            self.events.put(("accounts_ready", (seq, res, log_event)))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _refresh_ordinary_account(self, *, auto_bind: bool = False, log_event: bool = False):
+        self._scan_seq += 1
+        self._scanning_accounts = False
+        res = self.service.resolve_ordinary_account(auto_bind=auto_bind)
+        self.account_resolution = res
+        self._sync_ordinary_badge()
+        if log_event:
+            if res.state == "auto_bound" and res.account is not None:
+                self.note(f"已自动识别并绑定企微账号：{res.account.display_title}")
+            elif res.state == "invalid_bound":
+                self.note(res.message)
+        return res
+
     def _sync_ordinary_badge(self):
         if not hasattr(self, "ord_badge_box"):
             return
-        acct = self.service.settings.get("ordinary_account", "")
-        if acct and (Path(acct) / "CacheMapping").is_dir():
+        res = self.account_resolution
+        if res is None:
+            meta = self.service.get_setting("ordinary_account_meta") or {}
+            saved_name = str(meta.get("display_name") or "").strip()
+            if self.service.get_setting("ordinary_account") and saved_name:
+                self.ord_badge_box.configure(bg=ui.SUCCESS_BG)
+                self.ord_badge_lbl.configure(text="✓ 已绑定", fg=ui.SUCCESS, bg=ui.SUCCESS_BG)
+                if hasattr(self, "ord_account_var"):
+                    self.ord_account_var.set(f"当前账号：{saved_name}（正在核验…）" if self._scanning_accounts else f"当前账号：{saved_name}")
+                    self.ord_account_label.configure(fg=ui.SUB_INK)
+                if hasattr(self, "ord_account_button"):
+                    self.ord_account_button.configure(text="切换账号", style="Plain.TButton")
+            else:
+                self.ord_badge_box.configure(bg=ui.INFO_BG)
+                self.ord_badge_lbl.configure(text="正在识别…", fg=ui.BLUE, bg=ui.INFO_BG)
+                if hasattr(self, "ord_account_var"):
+                    self.ord_account_var.set("正在后台扫描本机企微账号…")
+                    self.ord_account_label.configure(fg=ui.MUTED)
+                if hasattr(self, "ord_account_button"):
+                    self.ord_account_button.configure(text="选择企微账号", style="Soft.TButton")
+            return
+
+        if res.state in ("bound", "auto_bound") and res.account is not None:
+            meta = self.service.get_setting("ordinary_account_meta") or {}
+            badge_text = "✓ 已自动识别" if meta.get("source") == "auto" else "✓ 已绑定"
             self.ord_badge_box.configure(bg=ui.SUCCESS_BG)
-            self.ord_badge_lbl.configure(text="✓ 已绑定账号", fg=ui.SUCCESS, bg=ui.SUCCESS_BG)
+            self.ord_badge_lbl.configure(text=badge_text, fg=ui.SUCCESS, bg=ui.SUCCESS_BG)
+            extra_count = len(res.report.usable_accounts)
+            suffix = f"（本机共 {extra_count} 个账号）" if extra_count > 1 else ""
+            if hasattr(self, "ord_account_var"):
+                self.ord_account_var.set(f"当前账号：{res.account.display_title}{suffix}")
+                self.ord_account_label.configure(fg=ui.SUB_INK)
+            if hasattr(self, "ord_account_button"):
+                self.ord_account_button.configure(text="切换账号", style="Plain.TButton")
+        elif res.state == "invalid_bound":
+            self.ord_badge_box.configure(bg=ui.ERROR_BG)
+            self.ord_badge_lbl.configure(text="⚠ 账号已失效", fg=ui.ERROR, bg=ui.ERROR_BG)
+            if hasattr(self, "ord_account_var"):
+                self.ord_account_var.set("原绑定账号目录已失效，请重新选择账号")
+                self.ord_account_label.configure(fg=ui.ERROR)
+            if hasattr(self, "ord_account_button"):
+                self.ord_account_button.configure(text="重新绑定账号", style="Soft.TButton")
+        elif res.state == "multiple":
+            count = len(res.report.usable_accounts)
+            self.ord_badge_box.configure(bg=ui.INFO_BG)
+            self.ord_badge_lbl.configure(text=f"发现 {count} 个账号", fg=ui.BLUE, bg=ui.INFO_BG)
+            if hasattr(self, "ord_account_var"):
+                self.ord_account_var.set(f"已自动发现 {count} 个企微账号，请选择后使用")
+                self.ord_account_label.configure(fg=ui.SUB_INK)
+            if hasattr(self, "ord_account_button"):
+                self.ord_account_button.configure(text="选择企微账号", style="Soft.TButton")
+        elif res.state == "needs_confirm":
+            self.ord_badge_box.configure(bg=ui.WARN_BG)
+            self.ord_badge_lbl.configure(text="待确认账号", fg=ui.WARN, bg=ui.WARN_BG)
+            if hasattr(self, "ord_account_var"):
+                self.ord_account_var.set("发现 1 个待确认账号，点击核对并绑定")
+                self.ord_account_label.configure(fg=ui.WARN)
+            if hasattr(self, "ord_account_button"):
+                self.ord_account_button.configure(text="确认企微账号", style="Soft.TButton")
         else:
             self.ord_badge_box.configure(bg=ui.WARN_BG)
-            self.ord_badge_lbl.configure(text="未设账号", fg=ui.WARN, bg=ui.WARN_BG)
+            self.ord_badge_lbl.configure(text="未绑定账号", fg=ui.WARN, bg=ui.WARN_BG)
+            if hasattr(self, "ord_account_var"):
+                self.ord_account_var.set("未自动发现可用账号，可手动指定目录")
+                self.ord_account_label.configure(fg=ui.MUTED)
+            if hasattr(self, "ord_account_button"):
+                self.ord_account_button.configure(text="选择企微账号", style="Soft.TButton")
 
     def _sync_result_badges(self, result):
         if not hasattr(self, "badges_row"):
@@ -313,6 +430,8 @@ class Application:
         self.manual_button.configure(state="disabled")
         self.cache_button.configure(state="disabled")
         self.output_button.configure(state="disabled")
+        if hasattr(self, "ord_account_button"):
+            self.ord_account_button.configure(state="disabled")
         if hasattr(self, "settings_button"):
             self.settings_button.configure(state="disabled")
         self.update_summary()
@@ -387,18 +506,36 @@ class Application:
             self.cancel.set()
             self.note("正在取消；已导出的内容会保留。")
 
-    def set_ordinary_account(self):
+    def _on_ordinary_account_bound(self, bound_account):
+        # Clear any in-progress range selection so start/end markers never mix across accounts.
+        self.range_state = None
+        self._scan_seq += 1
+        # Update UI immediately with the freshly bound account, then refresh full list in background.
+        if self.account_resolution is not None:
+            report = self.account_resolution.report
+            found = False
+            for item in report.accounts:
+                is_same = item.key == bound_account.key
+                item.is_bound = is_same
+                item.is_last_used = is_same
+                if is_same:
+                    found = True
+            if not found:
+                report.accounts.insert(0, bound_account)
+            self.account_resolution.state = "bound"
+            self.account_resolution.account = bound_account
+            self.account_resolution.message = f"当前已绑定：{bound_account.display_title}"
+        self.update_summary()
+        self.note(f"已绑定企微账号：{bound_account.display_title}，聊天区间状态已刷新。")
+        self._start_account_scan(auto_bind=False, log_event=False)
+
+    def set_ordinary_account(self, *, initial_resolution=None):
         if self.busy:
             return
-        path = ask_directory(self.root, "选择当前账号目录（目录内应有 CacheMapping）", self.service.settings["cache_root"])
-        if path:
-            if not (Path(path) / "CacheMapping").is_dir():
-                self.note("请选择包含 CacheMapping 的账号目录。")
-                return
-            self.service.settings["ordinary_account"] = path
-            self.service.save_settings()
-            self._sync_ordinary_badge()
-            self.note("普通消息缓存账号已绑定，请在切换企业微信账号后重新选择。")
+        from .account_ui import open_account_picker
+
+        res = initial_resolution if initial_resolution is not None else self.account_resolution
+        return open_account_picker(self, initial_resolution=res, on_bound=self._on_ordinary_account_bound)
 
     def manage_orders(self):
         from .project_ui import show
@@ -421,15 +558,27 @@ class Application:
         if delivery.get("path") and Path(delivery["path"]).exists():
             from .package import reveal_result
 
-            reveal_result(delivery["path"])
+            try:
+                reveal_result(delivery["path"])
+            except OSError as exc:
+                self.note(f"无法打开结果路径：{exc}")
+                self.headline.configure(fg=ui.ERROR)
             return
-        folder = Path(self.job["result"]["folder"]) if self.job and self.job.get("result") else Path(self.service.settings["output"])
+        folder = (
+            Path(self.job["result"]["folder"])
+            if self.job and self.job.get("result")
+            else Path(self.service.get_setting("output"))
+        )
         if self.job and self.job.get("project_archive") and not folder.is_dir():
             self.note("项目目录已移动或不可访问，请在“保存与导出设置”中重新定位。")
             self.manage_orders()
             return
-        folder.mkdir(parents=True, exist_ok=True)
-        os.startfile(folder)
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+            os.startfile(folder)
+        except OSError as exc:
+            self.note(f"无法打开导出目录：{exc}")
+            self.headline.configure(fg=ui.ERROR)
 
     def current_project_root(self) -> Path | None:
         """Resolve current job's archived project root, falling back to last used project."""
@@ -470,28 +619,40 @@ class Application:
 
     def set_cache(self):
         if not self.busy:
-            path = ask_directory(self.root, "选择企业微信 WXWork 根目录", self.service.settings["cache_root"])
+            try:
+                path = ask_directory(self.root, "选择企业微信 WXWork 根目录", self.service.get_setting("cache_root"))
+            except Exception as exc:
+                self.note(f"无法打开文件夹选择器：{exc}")
+                self.headline.configure(fg=ui.ERROR)
+                return
             if path:
-                self.service.settings["cache_root"] = path
-                self.service.save_settings()
-                self.note("缓存位置已保存；只读取整卡对应的账号目录。")
+                self.service.update_settings(cache_root=path)
+                self._start_account_scan(auto_bind=True, log_event=True)
+                self.note("缓存位置已保存；正在后台重新扫描可用企微账号。")
 
     def set_output(self):
         if not self.busy:
-            path = ask_directory(self.root, "选择本地导出位置", self.service.settings["output"])
+            try:
+                path = ask_directory(self.root, "选择本地导出位置", self.service.get_setting("output"))
+            except Exception as exc:
+                self.note(f"无法打开文件夹选择器：{exc}")
+                self.headline.configure(fg=ui.ERROR)
+                return
             if path:
-                self.service.settings["output"] = path
-                self.service.save_settings()
+                self.service.update_settings(output=path)
                 self.output_label.set(path)
 
     def _restore_buttons(self):
         self.manual_button.configure(state="normal")
         self.cache_button.configure(state="normal")
         self.output_button.configure(state="normal")
+        if hasattr(self, "ord_account_button"):
+            self.ord_account_button.configure(state="normal")
         if hasattr(self, "settings_button"):
             self.settings_button.configure(state="normal")
 
     def poll(self):
+        self._poll_after_id = None
         try:
             self.drain_events()
         except Exception as exc:
@@ -505,10 +666,24 @@ class Application:
                 pass
         finally:
             try:
-                if self.root.winfo_exists():
-                    self.root.after(60, self.poll)
+                if self.root.winfo_exists() and not (self.closing and not self.busy and not self._has_busy_dialogs()):
+                    self._poll_after_id = self.root.after(60, self.poll)
             except tk.TclError:
                 pass
+
+    def _has_busy_dialogs(self) -> bool:
+        alive = []
+        busy = False
+        for dlg in self._active_result_dialogs:
+            try:
+                if dlg.win.winfo_exists():
+                    alive.append(dlg)
+                    if getattr(dlg, "busy", False):
+                        busy = True
+            except tk.TclError:
+                pass
+        self._active_result_dialogs = alive
+        return busy or bool(getattr(self, "archiving_jobs", set()))
 
     def drain_events(self):
         self.fresh.observe(clipboard.GetClipboardSequenceNumber())
@@ -527,16 +702,48 @@ class Application:
             elif kind == "cancel":
                 self.request_cancel()
             elif kind == "range_begin":
-                if self.busy:
+                if self.busy or self._range_resolving:
                     self.notify_in_background("正在处理上一步，请稍候。", level="warn")
                     continue
                 self.range_state = None
-                if not self.service.settings.get("ordinary_account"):
-                    msg = "普通消息账号尚未设置。请点击主窗口的“配置普通消息账号”选择账号目录。"
+                self._range_resolving = True
+                self._scan_seq += 1
+                seq = self._scan_seq
+
+                def _resolve_for_range(target_val=value, scan_seq=seq):
+                    try:
+                        res = self.service.resolve_ordinary_account(auto_bind=True)
+                    except Exception:
+                        res = None
+                    self.events.put(("range_begin_ready", (scan_seq, target_val, res)))
+
+                threading.Thread(target=_resolve_for_range, daemon=True).start()
+            elif kind == "range_begin_ready":
+                scan_seq, target_val, res = value
+                self._range_resolving = False
+                if self.closing or self.busy or scan_seq != self._scan_seq:
+                    continue
+                if res is None:
+                    msg = "扫描企微账号失败，请重试或手动选择账号目录。"
+                    self.note(msg)
+                    self.notify_in_background(msg, level="error", title="普通消息区间导出")
+                    continue
+                self.account_resolution = res
+                self._sync_ordinary_badge()
+                if res.state in ("bound", "auto_bound") and res.account is not None:
+                    if res.state == "auto_bound":
+                        self.note(f"已自动识别并绑定企微账号：{res.account.display_title}")
+                    self.launch("range_begin", target_val)
+                else:
+                    msg = res.message
                     self.note(msg)
                     self.notify_in_background(msg, level="warn", title="普通消息区间导出")
-                else:
-                    self.launch(kind, value)
+                    try:
+                        self.root.deiconify()
+                        self.root.lift()
+                        self.set_ordinary_account(initial_resolution=res)
+                    except Exception:
+                        pass
             elif kind == "range_finish":
                 if self.busy:
                     self.notify_in_background("正在确认起点或导出，请等待成功提示。", level="warn")
@@ -558,6 +765,19 @@ class Application:
                 message = "已取消范围选择。" if self.cancel.is_set() else "起点已确认。可正常滚动，悬停末条消息后按 Ctrl+Alt+F9。"
                 self.note(message)
                 self.notify_in_background(message, level="warn" if self.cancel.is_set() else "ok", title="普通消息区间导出")
+            elif kind == "accounts_ready":
+                seq, res, log_event = value
+                if seq != self._scan_seq:
+                    continue
+                self._scanning_accounts = False
+                if res is not None:
+                    self.account_resolution = res
+                    self._sync_ordinary_badge()
+                    if log_event:
+                        if res.state == "auto_bound" and res.account is not None:
+                            self.note(f"已自动识别并绑定企微账号：{res.account.display_title}")
+                        elif res.state == "invalid_bound":
+                            self.note(res.message)
             elif kind == "consume":
                 self.fresh.consume(value)
             elif kind == "isolated":
@@ -612,7 +832,13 @@ class Application:
                     self.headline.configure(fg=ui.ERROR)
                     self.notify_in_background(value, level="error", title="操作未完成")
                 self.update_summary()
-        if self.closing and not self.busy:
+        if self.closing and not self.busy and not self._has_busy_dialogs():
+            if self._poll_after_id is not None:
+                try:
+                    self.root.after_cancel(self._poll_after_id)
+                except tk.TclError:
+                    pass
+                self._poll_after_id = None
             self.hotkeys.close()
             self._close_ocr()
             self.root.destroy()

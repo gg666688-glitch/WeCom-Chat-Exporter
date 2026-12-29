@@ -16,6 +16,21 @@ ENTRY='AI阅读入口.md'
 def sha(path):
     with path.open('rb') as stream:return hashlib.file_digest(stream,'sha256').hexdigest()
 
+_RESERVED_WIN_NAMES = re.compile(r'^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\..*)?$', re.IGNORECASE)
+
+
+def _validate_package_name(name, label='资料包名称'):
+    if (
+        not name
+        or Path(name).name != name
+        or name in ('.', '..')
+        or re.search(r'[<>:"/\\|?*\x00-\x1f]', name)
+        or name.endswith(('.', ' '))
+        or _RESERVED_WIN_NAMES.fullmatch(name)
+    ):
+        raise ValueError(f'{label}无效。')
+
+
 def material_files(source):
     source=Path(source).resolve(strict=True)
     manifest=json.loads((source/'manifest.json').read_text(encoding='utf8'))
@@ -47,11 +62,16 @@ def material_files(source):
     if len(rows)!=manifest['counts']['messages']:raise ValueError('消息数量与清单不一致。')
     markdown=(source/'聊天记录.md').read_text(encoding='utf8')
     linked=set()
-    for ref in re.findall(r'!?\[[^\n]*?\]\(([^\n]*?)\)',markdown):
-        name=unquote(ref)
-        if name.startswith(('images/','attachments/','screenshots/','evidence/')):
-            if name not in files:raise ValueError('Markdown 引用了清单之外或丢失的文件：'+name)
-            linked.add(name)
+    for line in markdown.splitlines():
+        # Archive.finish() prefixes every user chat body line with "> ".
+        # Skip quoted chat text so user-authored Markdown links never block packaging.
+        if line.lstrip().startswith('>'):
+            continue
+        for ref in re.findall(r'!?\[[^\n]*?\]\(([^\n]*?)\)', line):
+            name=unquote(ref)
+            if name.startswith(('images/','attachments/','screenshots/','evidence/')):
+                if name not in files:raise ValueError('Markdown 引用了清单之外或丢失的文件：'+name)
+                linked.add(name)
     assets={f for f in files if f not in ('聊天记录.md','manifest.json')}
     if not assets.issubset(linked):raise ValueError('部分成功资源缺少 Markdown 对应引用。')
     return manifest,files,missing
@@ -65,9 +85,9 @@ def build_package(source,output,kind='folder',cancel=None,*,name=None):
     if sha(source/"manifest.json")!=initial_manifest:raise ValueError("源清单正在变化，请等待导出完成后重试。")
     output.mkdir(parents=True,exist_ok=True)
     name=name or ('AI资料包-'+uuid.uuid4().hex[:12])
-    if Path(name).name!=name or any(c in name for c in '/\\:') or name in ('.','..'):raise ValueError('资料包名称无效。')
+    _validate_package_name(name, '资料包名称')
     if (output/(name+('.zip' if kind=='zip' else ''))).exists():raise ValueError('目标资料包已存在，未覆盖。')
-    staging=output/('.pending-'+name);staging.mkdir()
+    staging=output/('.pending-'+uuid.uuid4().hex[:8]+'-'+name);staging.mkdir()
     try:
         for filename in sorted(files):
             check(cancel)
@@ -98,7 +118,7 @@ def build_package(source,output,kind='folder',cancel=None,*,name=None):
         if sha(source/"manifest.json")!=initial_manifest:raise ValueError("源清单在打包期间发生变化，未生成成功包。")
         if kind=='folder':
             dest=output/name;staging.rename(dest);return str(dest)
-        dest=output/(name+'.zip');temporary=output/(name+'.zip.part')
+        dest=output/(name+'.zip');temporary=output/(name+'.'+uuid.uuid4().hex[:8]+'.zip.part')
         try:
             with zipfile.ZipFile(temporary,'x',zipfile.ZIP_DEFLATED,allowZip64=True) as z:
                 for path in sorted(staging.rglob('*')):
@@ -126,8 +146,8 @@ def build_standard_zip(source,output,*,name=None,cancel=None):
     files=inventory(source)
     output.mkdir(parents=True,exist_ok=True)
     name=name or ('完整资料-'+uuid.uuid4().hex[:12])
-    if Path(name).name!=name or any(c in name for c in '/\\:') or name in ('.','..'):raise ValueError('压缩包名称无效。')
-    target=output/(name+'.zip');temporary=output/(name+'.zip.part')
+    _validate_package_name(name, '压缩包名称')
+    target=output/(name+'.zip');temporary=output/(name+'.'+uuid.uuid4().hex[:8]+'.zip.part')
     if target.exists():raise ValueError('目标ZIP已存在，未覆盖。')
     try:
         with zipfile.ZipFile(temporary,'x',zipfile.ZIP_DEFLATED,allowZip64=True) as z:
@@ -147,5 +167,5 @@ def reveal_result(path):
     """Open a folder, or select the generated ZIP in Explorer."""
     import subprocess
     path=Path(path).resolve(strict=True)
-    if path.is_file():subprocess.Popen(['explorer.exe','/select,',str(path)])
+    if path.is_file():subprocess.Popen(['explorer.exe',f'/select,{path}'])
     else:os.startfile(str(path))

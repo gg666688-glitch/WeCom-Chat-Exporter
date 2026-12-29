@@ -56,12 +56,40 @@ def ask_directory(parent,title,initial=None):
     import win32gui
     owner=win32gui.GetAncestor(parent.winfo_id(),2)
     result=queue.Queue();done=tk.BooleanVar(parent,value=False);answer=[]
+    after_id=[None]
     def worker():
         try:result.put((choose_folder(owner,title,initial),None))
         except Exception as exc:result.put(('',exc))
     def poll():
-        try:answer.extend(result.get_nowait());done.set(True)
-        except queue.Empty:parent.after(50,poll)
-    threading.Thread(target=worker,daemon=False).start();parent.after(50,poll);parent.wait_variable(done)
+        after_id[0]=None
+        try:
+            if not parent.winfo_exists():
+                return
+        except tk.TclError:
+            return
+        try:
+            answer.extend(result.get_nowait())
+            done.set(True)
+        except queue.Empty:
+            try:
+                if parent.winfo_exists():
+                    after_id[0]=parent.after(50,poll)
+            except tk.TclError:
+                pass
+    threading.Thread(target=worker,daemon=True).start()
+    after_id[0]=parent.after(50,poll)
+    try:
+        parent.wait_variable(done)
+    except tk.TclError:
+        return ''
+    finally:
+        if after_id[0] is not None:
+            try:
+                if parent.winfo_exists():
+                    parent.after_cancel(after_id[0])
+            except tk.TclError:
+                pass
+    if len(answer)<2:
+        return ''
     if answer[1]:raise answer[1]
     return answer[0]

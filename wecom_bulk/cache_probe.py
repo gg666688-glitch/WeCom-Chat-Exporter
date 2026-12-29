@@ -32,9 +32,21 @@ def strings(data, depth=0):
 
 def inspect(card: Path, account: Path, baseline: Path | None = None, *, cancel=None, write_probe=True):
     check(cancel)
-    root = fields(clipboard_messages(card.read_bytes())[0])
-    container = fields(next(field.value for field in root if field.number == 8))
-    entries = [fields(field.value) for field in container if field.number == 1]
+    raw_roots = clipboard_messages(card.read_bytes())
+    entries = []
+    for root_index, raw_root in enumerate(raw_roots):
+        root = fields(raw_root)
+        container_raw = next(
+            (field.value for field in root if field.number == 8 and isinstance(field.value, bytes)),
+            None,
+        )
+        if container_raw is None:
+            continue
+        container = fields(container_raw)
+        prefix = "" if root_index == 0 else f"card{root_index + 1}."
+        for field in container:
+            if field.number == 1 and isinstance(field.value, bytes):
+                entries.append((prefix, fields(field.value)))
     candidates = set()
     per_entry = []
     def visit(rows, prefix="", depth=0):
@@ -45,14 +57,24 @@ def inspect(card: Path, account: Path, baseline: Path | None = None, *, cancel=N
             if not payloads:
                 continue
             payload = payloads[0]
+            if not isinstance(payload.value, bytes):
+                continue
             if payload.number == 107:
-                children = [fields(field.value) for field in fields(payload.value) if field.number == 1]
+                children = [
+                    fields(field.value)
+                    for field in fields(payload.value)
+                    if field.number == 1 and isinstance(field.value, bytes)
+                ]
                 visit(children, prefix + str(index) + ".", depth + 1)
                 continue
             values = list(strings(payload.value))
             candidates.update(values)
             per_entry.append({"index": prefix + str(index), "field": payload.number, "strings": values})
-    visit(entries)
+    by_prefix: dict[str, list] = {}
+    for prefix, row in entries:
+        by_prefix.setdefault(prefix, []).append(row)
+    for prefix, group in by_prefix.items():
+        visit(group, prefix=prefix)
     keys = set(candidates)
     for value in candidates:
         keys.add(hashlib.md5(value.encode("utf-8")).hexdigest())
@@ -65,7 +87,7 @@ def inspect(card: Path, account: Path, baseline: Path | None = None, *, cancel=N
                 with candidate.open("rb") as stream:
                     if stream.read(16) != b"SQLite format 3\0":
                         continue
-                with closing(sqlite3.connect(candidate.as_uri() + "?mode=ro", uri=True, timeout=1)) as conn:
+                with closing(sqlite3.connect(candidate.resolve().as_uri() + "?mode=ro", uri=True, timeout=1)) as conn:
                     conn.execute("PRAGMA query_only=ON")
                     if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='mapping'").fetchone():
                         valid.append(candidate)
@@ -79,7 +101,7 @@ def inspect(card: Path, account: Path, baseline: Path | None = None, *, cancel=N
         if stream.read(16) != b"SQLite format 3\0":
             raise RuntimeError("Mapping is not plaintext SQLite; not opened")
     found = []
-    with closing(sqlite3.connect(mapping[0].as_uri() + "?mode=ro", uri=True, timeout=1)) as connection:
+    with closing(sqlite3.connect(mapping[0].resolve().as_uri() + "?mode=ro", uri=True, timeout=1)) as connection:
         connection.execute("PRAGMA query_only=ON")
         values = list(keys)
         for start in range(0, len(values), 200):

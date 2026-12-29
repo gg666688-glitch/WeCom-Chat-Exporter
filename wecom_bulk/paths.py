@@ -47,18 +47,13 @@ def ocr_temp_root(home: Path | None = None) -> Path:
 def debug_dir(home: Path | None = None) -> Path:
     """Return a writable directory for optional failure diagnostics."""
     base = (Path(home) if home else default_home()) / "state" / "debug"
-    base.mkdir(parents=True, exist_ok=True)
-    return base
-
-
-def resource_root() -> Path:
-    """Return the root directory containing bundled assets in source or PyInstaller onedir mode."""
-    if getattr(sys, "frozen", False):
-        meipass = getattr(sys, "_MEIPASS", None)
-        if meipass:
-            return Path(meipass)
-        return Path(sys.executable).resolve().parent
-    return Path(__file__).resolve().parent.parent
+    try:
+        base.mkdir(parents=True, exist_ok=True)
+        return base
+    except OSError:
+        fallback = Path(tempfile.gettempdir()) / "wecom-exporter-debug"
+        fallback.mkdir(parents=True, exist_ok=True)
+        return fallback
 
 
 def resource_path(*parts: str, must_exist: bool = False) -> Path:

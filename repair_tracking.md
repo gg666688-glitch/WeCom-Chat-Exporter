@@ -1,0 +1,40 @@
+# 问题追踪表（WeCom Desk 全面修复与治理）
+
+基准分支：`main`（HEAD `843a06f`，含原有 9 个未提交账号发现功能与 v1.0.1 版本准备改动）
+基准备份：已备份至独立外部临时快照目录（未改动原有 Git 历史）
+最终自动化测试：`.runtime\Scripts\python.exe`（Python 3.14.4），99 项全部通过（原有 78 + 阶段 1 新增 15 + 阶段 2 新增 6），Tkinter `after` 泄漏 0 次
+
+| ID | 原始问题 | 优先级 | 关联文件 | 修复方案 | 修改状态 | 测试证据 | 剩余风险 |
+|---|---|---|---|---|---|---|---|
+| F-01 | `account_key()` 未做 `.resolve()`，与 `_same_path()` 规范化不一致 | P1 | `wecom_bulk/accounts.py:account_key` | 使用 `Path(path).resolve(strict=False)` 统一规范化后再求哈希 | 已验证 | `test_stage1_regressions.py::test_f01_account_key_canonicalizes_paths` PASS | 无 |
+| F-02 | 相对路径传入 `validate_account_dir()` 触发 `db_path.as_uri()` `ValueError` | P1 | `wecom_bulk/accounts.py:_inspect_cache_mapping` | 改为 `db_path.resolve().as_uri()` 并捕获 `ValueError` | 已验证 | `test_stage1_regressions.py::test_f02_f03_relative_path_sqlite_uri_does_not_crash` PASS | 无 |
+| F-03 | `cache_probe.py` 直接调用 `as_uri()`，相对路径崩溃 | P1 | `wecom_bulk/cache_probe.py:inspect` | 改为 `candidate.resolve().as_uri()` 与 `mapping[0].resolve().as_uri()` | 已验证 | `test_stage1_regressions.py::test_f02_f03_relative_path_sqlite_uri_does_not_crash` PASS | 无 |
+| F-04 | `Service.settings` 多处并发读写绕过 `_settings_lock` | P1 | `wecom_bulk/service.py`, `app.py`, `account_ui.py` | 收敛为持锁 `get_setting()` / `update_settings()` | 已验证 | `test_stage1_regressions.py::test_f04_concurrent_settings_access_thread_safe` PASS | 无 |
+| F-05 | `AccountPickerDialog._rescan()` 后台线程直接操作 Tk widget | P0/P1 | `wecom_bulk/account_ui.py:_rescan` | 改为 `queue.Queue` + 主线程定时轮询与 `<Destroy>` 清理 | 已验证 | `test_accounts.py` + `stage4_desktop_e2e.log` PASS | 无 |
+| F-06 | `Ctrl+Alt+F8` 在 UI 主线程同步执行多次 SQLite 扫描 | P1 | `wecom_bulk/app.py`, `service.py`, `accounts.py` | 复用单次扫描验证结果，将 F8 账号解析移至后台线程回传 `range_begin_ready` | 已验证 | `test_accounts.py` + `stage1_tests.log` PASS | 无 |
+| F-07 | `build_release.ps1` 默认 `$Version = "1.0.0"` 覆盖 `1.0.1` | P1 | `packaging/build_release.ps1` | 默认空值并自动从 `wecom_bulk/__init__.py` 解析 `APP_VERSION` | 已验证 | `test_stage1_regressions.py::test_f07_build_release_reads_version_from_init` + 实测打包 v1.0.1 | 无 |
+| F-08 | `export.py` 缓存文件异常与 Pillow `DecompressionBombError` 中止整批导出 | P1 | `wecom_bulk/export.py:candidates`, `parse` | 单候选 `OSError`/`DecompressionBombError`/`ValueError` 隔离与非字节字段防御 | 已验证 | `test_stage1_regressions.py::test_f08_candidates_isolates_corrupt_and_bomb_images` PASS | 无 |
+| F-09 | 右键菜单点击未校验截图尺寸与窗口矩形 DPI 换算 | P1 | `wecom_bulk/acquire.py`, `ordinary.py` | 新增 `_menu_click_point()` 按窗口/截图比例换算，`GetDpiForWindow` 兜底 `1.0` | 已验证 | `test_stage1_regressions.py::test_f09_menu_click_point_handles_dpi_ratio` PASS | 跨 DPI 物理多屏需人工复核 |
+| F-10 | `ordinary.selected_rows()` 硬编码未缩放像素，高 DPI 失效 | P1 | `wecom_bulk/ordinary.py:selected_rows`, `begin`, `finish` | 按窗口 DPI 缩放复选框高度阈值与布局边距 | 已验证 | `test_stage1_regressions.py::test_f10_selected_rows_supports_200_percent_dpi` PASS | 4K 实机企微需人工复核 |
+| F-11 | `EnumWindows` 回调与 `finally` 中 `PostMessage`/`backup.restore()` 未防护异常 | P1 | `wecom_bulk/acquire.py`, `ordinary.py` | 枚举回调与 `finally` 清理全部加异常隔离 | 已验证 | `test_audit_regressions.py` + `stage1_tests.log` PASS | 无 |
+| F-12 | 多根 Boost 帧空格兼容及 `cache_probe.py` 仅扫描 `[0]` | P1 | `wecom_bulk/wire.py`, `cache_probe.py` | 支持可选空格并遍历全部根消息提取缓存候选 | 已验证 | `test_stage1_regressions.py::test_f12_multi_root_boost_framing_and_cache_probe` PASS | 无 |
+| F-13 | `LocalOCR.read()` 超时后响应队列 1-off 错位 | P1 | `wecom_export/ocr.py:LocalOCR` | 超时立即强杀子进程、过滤空 `words`、`finally` 清理临时文件 | 已验证 | `test_stage1_regressions.py::test_f13_local_ocr_timeout_kills_process_to_prevent_desync` PASS | 无 |
+| F-14 | `package.py` 误将聊天正文 Markdown 链接当资产引用阻断打包 | P1 | `wecom_bulk/package.py:material_files`, `build_package` | 跳过 `>` 引用行聊天正文；统一 `_validate_package_name()` 与唯一 staging 目录 | 已验证 | `test_stage1_regressions.py::test_f14_quoted_chat_markdown_link_does_not_block_package` + `test_package.py` PASS | 无 |
+| F-15 | `make_working_copy()` 硬编码 `self.home / "exports"` 拒绝自定义输出目录 | P1 | `wecom_bulk/service.py:make_working_copy` | 同时允许配置的 `settings["output"]` 与默认导出目录 | 已验证 | `test_stage1_regressions.py::test_f15_make_working_copy_allows_custom_output_dir` PASS | 无 |
+| F-16 | `Projects.archive()` 先遍历符号链接再拒绝，失败残留 `.pending-*` | P1 | `wecom_bulk/projects.py:inventory`, `archive` | 改用 `os.walk(followlinks=False)` 先拦截链接；失败自动清理 `.pending-*` | 已验证 | `test_stage1_regressions.py::test_f16_f18_projects_reentrant_lock_and_archive_cleanup` PASS | 无 |
+| F-17 | Orca CLI `.cmd`/`.bat` 包装器参数长度、换行与非 UTF-8 异常 | P1 | `wecom_bulk/orders.py`, `projects.py` | 增加 `errors="replace"`、拦截 `.cmd` 换行/超长并提前落盘通知文件 | 已验证 | `test_stage1_regressions.py::test_f17_orca_cmd_shim_blocks_multiline_args` PASS | 无 |
+| F-18 | `Projects.locked()` 同线程重入死锁及持锁执行 60s+ CLI | P1 | `wecom_bulk/projects.py:locked`, `send` | 增加线程局部重入计数；将外部 CLI 调用移出文件锁 | 已验证 | `test_stage1_regressions.py::test_f16_f18_projects_reentrant_lock_and_archive_cleanup` + `test_projects.py` PASS | 无 |
+| F-19 | 关闭主窗口强杀正在归档/发送的 `ResultDialog` | P1 | `wecom_bulk/app.py`, `project_ui.py` | 跟踪活跃保存框，关闭时等待忙碌弹窗完成 | 已验证 | `test_stage1_regressions.py::test_f19_f23_result_dialog_blocks_parent_destroy_and_unc_does_not_probe` PASS | 无 |
+| F-20 | `settings.json` / `last-job.json` 损坏导致无法启动 | P1 | `wecom_bulk/service.py` | 损坏配置备份并回退默认值，损坏 `last-job` 安全返回 `None` | 已验证 | `test_stage1_regressions.py::test_f20_corrupt_settings_and_last_job_do_not_block_startup` PASS | 无 |
+| F-21 | `native_dialogs.ask_directory` 父窗销毁抛 `IndexError` 与非 daemon 线程 | P1 | `wecom_bulk/native_dialogs.py`, `app.py` | 改为 `daemon=True`，轮询检查父窗存活与结果长度；调用方加异常捕获 | 已验证 | `stage1_tests.log` + 代码核验 PASS | 无 |
+| F-22 | `AccountPickerDialog` 重命名关闭后父框 `grab_set` 丢失 | P1 | `wecom_bulk/account_ui.py:_rename_account` | 子框销毁后自动恢复 `self.win.grab_set()` | 已验证 | `test_accounts.py` + `stage4_desktop_e2e.log` PASS | 无 |
+| F-23 | `ResultDialog.changed()` 每次按键同步查文件系统卡死 UNC 路径 | P1 | `wecom_bulk/project_ui.py:changed` | 对 UNC 路径跳过即时探测并捕获 `OSError` | 已验证 | `stage4_desktop_e2e.log` + `test_audit_regressions.py` PASS | 无 |
+| F-24 | 触控板小 `delta` 无法滚动；`os.startfile`/`clipboard_clear` 缺异常处理 | P1 | `wecom_bulk/ui.py`, `project_ui.py`, `app.py` | 修复非零步进与 `<Destroy>` 解绑；统一系统边界异常捕获 | 已验证 | `stage1_tests.log` + `stage4_desktop_e2e.log` PASS | 无 |
+| F-25 | `Projects.reconcile()` 恢复 `uncertain` 后无 `requestId` 无法进入 `processed` | P2 | `wecom_bulk/projects.py:reconcile` | 回填 `requestId` 或允许 `native_chat_user_entry` 配合有效 token 回执转入 `processed` | 已验证 | `test_stage2_regressions.py::test_f25_recovered_uncertain_notification_reaches_processed_with_valid_receipt` PASS | 无 |
+| F-26 | 副屏弹窗与 Toast 强行拉回主屏 | P2 | `wecom_bulk/ui.py`, `app.py` | 使用 Win32 `MonitorFromWindow`/`GetMonitorInfoW` 按当前显示器工作区定位 | 已验证 | `test_stage2_regressions.py::test_f26_center_window_respects_secondary_negative_monitor` PASS | 物理双屏需人工复核 |
+| F-27 | 窗口销毁残留 `after` 回调触发 `invalid command name "...poll"` | P2 | `wecom_bulk/app.py`, `project_ui.py`, `account_ui.py` | 记录 `after_id` 并在 `close()` 与 `<Destroy>` 时 `after_cancel` | 已验证 | `test_logs/stage2_tests.log` 泄漏数 = 0 | 无 |
+| F-28 | `state/` 任务快照、原图与运行日志无清理/轮转 | P2 | `wecom_bulk/service.py`, `app.py` | 日志 >2MB 轮转；后台保守清理保留活跃任务、最近 30 条与被引用原图 | 已验证 | `test_stage2_regressions.py::test_f28_prune_state_keeps_active_and_referenced_originals` PASS | 无 |
+| F-29 | 固定 `.part` 文件名异常中断后阻断重试 | P2 | `wecom_bulk/export.py`, `service.py`, `package.py` | 改用随机后缀 `.part` | 已验证 | `test_stage2_regressions.py::test_f29_save_succeeds_even_with_stale_part_file` PASS | 无 |
+| F-30 | `reveal_result()` 拆开 `/select,` 与路径导致含逗号文件名失败 | P2 | `wecom_bulk/package.py:reveal_result` | 合并为单参数 `f"/select,{path}"` | 已验证 | `test_stage2_regressions.py::test_f30_reveal_result_passes_single_select_arg_for_comma_path` PASS | 无 |
+| F-31 | `启动开发版.cmd` 漏传 `%*`；`WeComDesk.iss` 重复匹配 `WeComDesk.exe` | P2 | `启动开发版.cmd`, `packaging/WeComDesk.iss` | 补全 `%*` 并移除重复 `[Files]` 行 | 已验证 | `test_stage2_regressions.py::test_f31_dev_cmd_and_iss_fixed` PASS | 无 |
+| F-32 | 死代码清理与重复逻辑收敛 | P2 | 见 `cleanup_report.md` | 删除零引用 `order_ui.py` 及废弃函数，收敛 5 处重复实现，保留有测试/文档价值的脚本 | 已验证 | `test_logs/stage3_tests.log` 99 项全部通过 | 无 |

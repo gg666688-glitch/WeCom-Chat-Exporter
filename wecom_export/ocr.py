@@ -55,46 +55,79 @@ class LocalOCR:
     def is_alive(self) -> bool:
         return self.proc.poll() is None
 
+    def _terminate_proc(self):
+        if self.proc.poll() is None:
+            try:
+                if self.proc.stdin:
+                    self.proc.stdin.close()
+            except OSError:
+                pass
+            try:
+                self.proc.kill()
+                self.proc.wait(timeout=3)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+
     def read(self, image, scale=2, evidence: Path | None = None):
         with self._lock:
+            if not self.is_alive():
+                raise RuntimeError("本地 OCR 服务已退出，请重新初始化。")
             self.counter += 1
             source = self.folder / f"{self.counter}.png"
             dest = source.with_suffix(".json")
-            scale = min(scale, 2500 / max(image.size))
-            image.resize((round(image.width * scale), round(image.height * scale))).save(source)
-            self.proc.stdin.write(json.dumps({"input": str(source), "output": str(dest)}, ensure_ascii=True) + "\n")
-            self.proc.stdin.flush()
             try:
-                line = self.responses.get(timeout=25)
-            except queue.Empty:
-                raise RuntimeError("本地 OCR 超时")
-            if line is None:
-                raise RuntimeError("本地 OCR 服务退出：" + "".join(self.stderr)[-1000:])
-            status = json.loads(line)
-            if not status.get("ok"):
-                raise RuntimeError("本地 OCR 失败：" + status.get("error", ""))
-            data = json.loads(dest.read_text(encoding="utf-8-sig"))
-            for row in data["lines"]:
-                words = row["words"]
-                row["x"] = min(w["x"] for w in words) / scale
-                row["y"] = min(w["y"] for w in words) / scale
-                row["right"] = max(w["x"] + w["width"] for w in words) / scale
-                row["bottom"] = max(w["y"] + w["height"] for w in words) / scale
-            if evidence:
-                evidence.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-            source.unlink(missing_ok=True)
-            dest.unlink(missing_ok=True)
-            return data["lines"]
+                scale = min(scale, 2500 / max(1, max(image.size)))
+                image.resize((max(1, round(image.width * scale)), max(1, round(image.height * scale)))).save(source)
+                self.proc.stdin.write(json.dumps({"input": str(source), "output": str(dest)}, ensure_ascii=True) + "\n")
+                self.proc.stdin.flush()
+                try:
+                    line = self.responses.get(timeout=25)
+                except queue.Empty:
+                    self._terminate_proc()
+                    raise RuntimeError("本地 OCR 超时")
+                if line is None:
+                    raise RuntimeError("本地 OCR 服务退出：" + "".join(self.stderr)[-1000:])
+                status = json.loads(line)
+                if not status.get("ok"):
+                    raise RuntimeError("本地 OCR 失败：" + status.get("error", ""))
+                data = json.loads(dest.read_text(encoding="utf-8-sig"))
+                valid_lines = []
+                for row in data.get("lines", []):
+                    words = row.get("words") or []
+                    if not words:
+                        continue
+                    row["x"] = min(w["x"] for w in words) / scale
+                    row["y"] = min(w["y"] for w in words) / scale
+                    row["right"] = max(w["x"] + w["width"] for w in words) / scale
+                    row["bottom"] = max(w["y"] + w["height"] for w in words) / scale
+                    valid_lines.append(row)
+                data["lines"] = valid_lines
+                if evidence:
+                    evidence.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+                return valid_lines
+            finally:
+                source.unlink(missing_ok=True)
+                dest.unlink(missing_ok=True)
 
     def close(self):
         if self.proc.poll() is None:
-            self.proc.stdin.close()
+            try:
+                if self.proc.stdin:
+                    self.proc.stdin.close()
+            except OSError:
+                pass
             try:
                 self.proc.wait(timeout=3)
             except subprocess.TimeoutExpired:
-                self.proc.kill()
-                self.proc.wait()
-        self.temp.cleanup()
+                try:
+                    self.proc.kill()
+                    self.proc.wait(timeout=3)
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
+        try:
+            self.temp.cleanup()
+        except OSError:
+            pass
 
     def __enter__(self):
         return self

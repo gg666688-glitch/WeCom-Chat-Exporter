@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import os
-from pathlib import Path
 import tkinter as tk
 from tkinter import ttk
 
@@ -36,23 +35,61 @@ INFO_BG = "#eef4ff"
 FONT = "Microsoft YaHei UI"
 
 
+def ui_scale(root: tk.Misc, cap: float = 1.4) -> float:
+    """Unified DPI scale factor capped for balanced desktop layout."""
+    try:
+        return min(root.winfo_fpixels("1i") / 96, cap)
+    except tk.TclError:
+        return 1.0
+
+
+def monitor_work_area(widget: tk.Misc) -> tuple[int, int, int, int]:
+    """Return (left, top, right, bottom) work area of the monitor containing widget."""
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class _MONITORINFO(ctypes.Structure):
+            _fields_ = [
+                ("cbSize", wintypes.DWORD),
+                ("rcMonitor", wintypes.RECT),
+                ("rcWork", wintypes.RECT),
+                ("dwFlags", wintypes.DWORD),
+            ]
+
+        hwnd = widget.winfo_id()
+        user32 = ctypes.windll.user32
+        hmon = user32.MonitorFromWindow(hwnd, 2)  # MONITOR_DEFAULTTONEAREST
+        if hmon:
+            info = _MONITORINFO()
+            info.cbSize = ctypes.sizeof(_MONITORINFO)
+            if user32.GetMonitorInfoW(hmon, ctypes.byref(info)):
+                r = info.rcWork
+                if r.right > r.left and r.bottom > r.top:
+                    return r.left, r.top, r.right, r.bottom
+    except Exception:
+        pass
+    return 0, 0, widget.winfo_screenwidth(), widget.winfo_screenheight()
+
+
 def center_window(win: tk.Toplevel | tk.Tk, parent: tk.Misc | None = None, width: int | None = None, height: int | None = None):
-    """Center a window on its parent or the screen, clamped inside visible screen bounds."""
+    """Center a window on its parent or the monitor work area, supporting multi-monitor setups."""
     win.update_idletasks()
     w = width or win.winfo_width() or win.winfo_reqwidth()
     h = height or win.winfo_height() or win.winfo_reqheight()
-    sw = win.winfo_screenwidth()
-    sh = win.winfo_screenheight()
-    w = min(w, sw - 40)
-    h = min(h, sh - 60)
+    ref = parent if (parent is not None and parent.winfo_exists()) else win
+    ml, mt, mr, mb = monitor_work_area(ref)
+    mw, mh = mr - ml, mb - mt
+    w = min(w, max(200, mw - 40))
+    h = min(h, max(160, mh - 60))
     if parent is not None and parent.winfo_exists() and parent.winfo_viewable():
         px = parent.winfo_rootx() + (parent.winfo_width() - w) // 2
         py = parent.winfo_rooty() + (parent.winfo_height() - h) // 2
     else:
-        px = (sw - w) // 2
-        py = (sh - h) // 2
-    px = max(20, min(px, sw - w - 20))
-    py = max(20, min(py, sh - h - 50))
+        px = ml + (mw - w) // 2
+        py = mt + (mh - h) // 2
+    px = max(ml + 12, min(px, mr - w - 12))
+    py = max(mt + 12, min(py, mb - h - 12))
     win.geometry(f"{w}x{h}+{px}+{py}")
 
 
@@ -130,8 +167,6 @@ def _button_styles(root, px):
     )
     if not hasattr(root, "ui_images"):
         root.ui_images = []
-    if not hasattr(root, "button_images"):
-        root.button_images = root.ui_images
 
     def shape(fill, border, bg=PAPER):
         size = max(20, px(24))
@@ -358,13 +393,27 @@ class ScrollBody(tk.Frame):
         self.canvas.bind("<Configure>", on_canvas_configure)
 
         def wheel(event):
-            if not self.winfo_exists() or not self._bar_visible:
+            if not self.winfo_exists() or not self._bar_visible or not event.delta:
                 return
             widget = self.winfo_containing(event.x_root, event.y_root)
             if widget and str(widget).startswith(str(self)):
-                self.canvas.yview_scroll(-int(event.delta / 120), "units")
+                steps = max(1, abs(event.delta) // 120)
+                direction = -1 if event.delta > 0 else 1
+                self.canvas.yview_scroll(direction * steps, "units")
 
-        self._wheel_bind = parent.winfo_toplevel().bind("<MouseWheel>", wheel, add="+")
+        toplevel = parent.winfo_toplevel()
+        self._wheel_bind = toplevel.bind("<MouseWheel>", wheel, add="+")
+
+        def _cleanup_wheel(event):
+            if event.widget is self and self._wheel_bind:
+                try:
+                    if toplevel.winfo_exists():
+                        toplevel.unbind("<MouseWheel>", self._wheel_bind)
+                except tk.TclError:
+                    pass
+                self._wheel_bind = None
+
+        self.bind("<Destroy>", _cleanup_wheel, add="+")
 
 
 def open_help_dialog(app):
@@ -412,7 +461,7 @@ def open_help_dialog(app):
     rows = (
         ("Ctrl + Alt + E", "一键导出合并聊天记录卡片", "鼠标悬停在企微原会话的「聊天记录」卡片上按快捷键，松开按键稍候即可。"),
         ("Ctrl + Alt + Shift + E", "导出刚手动复制的整卡", "在原会话右键整张卡片点击「复制」，2 分钟内按此键或点主界面按钮。"),
-        ("Ctrl + Alt + F8 / F9", "导出普通聊天连续区间", "先设好普通消息账号；悬停首条按 F8 标起点，滚动后悬停末条按 F9 标终点。"),
+        ("Ctrl + Alt + F8 / F9", "导出普通聊天连续区间", "自动识别或选择企微账号后，悬停首条按 F8 标起点，滚动后悬停末条按 F9 标终点。"),
         ("Ctrl + Alt + F10", "随时安全取消当前任务", "首次导出取消会保留已导出的部分；补全取消不破坏原完整清单。"),
     )
     for key, title, desc in rows:
@@ -593,12 +642,18 @@ def build(app):
 
     def copy_log():
         content = app.log.get("1.0", "end-1c")
-        root.clipboard_clear()
-        root.clipboard_append(content)
+        try:
+            root.clipboard_clear()
+            root.clipboard_append(content)
+        except tk.TclError as exc:
+            app.note(f"无法复制到剪贴板：{exc}")
 
     def open_log_dir():
-        app.service.state.mkdir(parents=True, exist_ok=True)
-        os.startfile(app.service.state)
+        try:
+            app.service.state.mkdir(parents=True, exist_ok=True)
+            os.startfile(app.service.state)
+        except OSError as exc:
+            app.note(f"无法打开日志目录：{exc}")
 
     def clear_log_view():
         app.log.configure(state="normal")
@@ -724,15 +779,26 @@ def build(app):
 
     label(
         oc,
-        "悬停首条按 F8 标记起点，正常滚动后悬停末条按 F9 标记终点，一次复制区间消息。",
+        "悬停首条按 F8 标起点，滚动后悬停末条按 F9 标终点，一次复制区间消息。",
         12,
         MUTED,
         wraplength=px(310),
-    ).pack(anchor="w", pady=(0, px(10)))
+    ).pack(anchor="w", pady=(0, px(6)))
+
+    app.ord_account_var = tk.StringVar(value="正在识别本机企微账号…")
+    app.ord_account_label = label(
+        oc,
+        size=11,
+        color=SUB_INK,
+        textvariable=app.ord_account_var,
+        wraplength=px(310),
+    )
+    app.ord_account_label.pack(anchor="w", pady=(0, px(8)))
 
     o_foot = tk.Frame(oc, bg=PAPER)
     o_foot.pack(fill="x", side="bottom")
-    button(o_foot, "配置普通消息账号", app.set_ordinary_account, "Plain").pack(side="left")
+    app.ord_account_button = button(o_foot, "选择企微账号", app.set_ordinary_account, "Soft")
+    app.ord_account_button.pack(side="left")
 
     # --- Area 2: Current Export Status, Result Badges, Actions & Supplement ---
     result_card = tk.Frame(scroll.body, bg=PAPER, highlightthickness=1, highlightbackground=LINE)

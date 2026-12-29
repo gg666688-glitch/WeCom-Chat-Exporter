@@ -24,10 +24,15 @@ class Orca:
 
     def call(self,*args):
         env=os.environ.copy()
+        str_args=[str(a) for a in args]
+        if str(self.command).lower().endswith(('.cmd','.bat')):
+            # cmd.exe truncates command lines above ~8191 chars and splits on bare newlines.
+            if any('\n' in a or '\r' in a for a in str_args) or sum(len(a)+3 for a in str_args) > 7500:
+                raise OrcaRejected('Orca CLI (.cmd) 参数包含换行或超长，请改用通知文件方式发送。', definite=True)
         # A user-operated desktop app uses native agent send, not another agent's mailbox.
         try:
-            result=subprocess.run([self.command,*map(str,args),'--json'],capture_output=True,encoding='utf8',
-                                  timeout=60,creationflags=subprocess.CREATE_NO_WINDOW,env=env)
+            result=subprocess.run([self.command,*str_args,'--json'],capture_output=True,encoding='utf8',
+                                  errors='replace',timeout=60,creationflags=subprocess.CREATE_NO_WINDOW,env=env)
         except OSError as exc:raise OrcaRejected('无法启动 Orca CLI：'+str(exc)) from exc
         try:data=json.loads(result.stdout)
         except ValueError:raise RuntimeError('Orca 未返回有效回执。请检查是否已启动。')

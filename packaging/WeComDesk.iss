@@ -1,4 +1,4 @@
-; Inno Setup 6 script for WeCom Desk v1.0.0 (Windows x64, per-user non-admin installer)
+; Inno Setup 6 script for WeCom Desk (Windows x64, per-user non-admin installer)
 ; Hard data-protection guarantees:
 ;   1. Program files install to {localappdata}\Programs\WeCom Desk (customizable).
 ;   2. User data is NEVER stored inside {app} and NEVER deleted during upgrade or uninstall.
@@ -6,7 +6,9 @@
 
 #define MyAppName "WeCom Desk"
 #define MyAppSubtitle "WeCom Chat Data Workspace"
-#define MyAppVersion "1.0.0"
+#ifndef MyAppVersion
+  #define MyAppVersion "1.0.1"
+#endif
 #define MyAppPublisher "WeCom Desk"
 #define MyAppExeName "WeComDesk.exe"
 #define MyAppMutex "Local\WeComDeskRunning,Local\WeComBulkExporter"
@@ -57,7 +59,6 @@ Name: "desktopicon"; Description: "创建桌面快捷方式 (&D)"; GroupDescript
 
 [Files]
 ; Only bundle verified PyInstaller onedir program files. Never package user data.
-Source: "{#DistDir}\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#DistDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]

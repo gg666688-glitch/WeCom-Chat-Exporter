@@ -84,11 +84,15 @@ class ResultDialog:
         self.events = queue.Queue()
         self.polls = 0
         self.controls = []
+        self._poll_after_id = None
+        self._sync_after_id = None
 
         self.win = tk.Toplevel(app.root)
+        if hasattr(app, "_active_result_dialogs"):
+            app._active_result_dialogs.append(self)
         self.win.title("导出结果与保存")
         self.win.configure(bg=ui.CANVAS)
-        self.scale = min(app.root.winfo_fpixels("1i") / 96, 1.4)
+        self.scale = ui.ui_scale(app.root)
         self.px = lambda n: round(n * self.scale)
 
         max_w = app.root.winfo_screenwidth() - 60
@@ -355,6 +359,7 @@ class ResultDialog:
         self.win.bind("<Configure>", sync_wraps)
         self.win.bind("<Escape>", lambda _e: self.close() if not self.busy else None)
         self.win.protocol("WM_DELETE_WINDOW", self.close)
+        self.win.bind("<Destroy>", self._on_win_destroy, add="+")
         self.changed()
 
         # Fit exact height so all controls are visible without scrolling, then center on parent
@@ -363,16 +368,19 @@ class ResultDialog:
         final_h = min(max(init_h, needed_h), max_h)
         ui.center_window(self.win, app.root, init_w, final_h)
 
-        self.win.after(60, self.poll)
+        self._poll_after_id = self.win.after(60, self.poll)
         self.win.lift()
         self.win.focus_force()
 
     def copy_target_path(self):
         value = self.target.get()
         if value and not value.startswith("请选择"):
-            self.win.clipboard_clear()
-            self.win.clipboard_append(value)
-            self.set_status("已复制目标路径到剪贴板。", "ok")
+            try:
+                self.win.clipboard_clear()
+                self.win.clipboard_append(value)
+                self.set_status("已复制目标路径到剪贴板。", "ok")
+            except tk.TclError as exc:
+                self.set_status(f"无法复制路径到剪贴板：{exc}", "warn")
 
     def reset_package_output(self):
         self.package_output.set("")
@@ -449,18 +457,34 @@ class ResultDialog:
             else:
                 root = None
             if root:
-                root = Path(os.path.abspath(os.path.expanduser(str(root))))
+                raw_root = str(root)
+                is_unc = raw_root.startswith(("\\\\", "//"))
+                if not is_unc:
+                    try:
+                        root = Path(os.path.abspath(os.path.expanduser(raw_root)))
+                    except OSError:
+                        root = None
             if root:
-                project = next((p for p in self.recent if os.path.normcase(p["root"]) == os.path.normcase(str(root))), None)
+                raw_root = str(root)
+                is_unc = raw_root.startswith(("\\\\", "//"))
+                project = next((p for p in self.recent if os.path.normcase(p["root"]) == os.path.normcase(raw_root)), None)
                 sequence = max([b["sequence"] for b in project["batches"]] + [0]) + 1 if project else 1
-                while (root / DATA_DIR / f"{sequence:03d}_资料").exists():
-                    sequence += 1
+                if not is_unc:
+                    try:
+                        while (root / DATA_DIR / f"{sequence:03d}_资料").exists():
+                            sequence += 1
+                    except OSError:
+                        pass
                 existing = next((b for b in project["batches"] if self.source == root / DATA_DIR / b["name"]), None) if project else None
                 self.target.set(str(root / DATA_DIR / (existing["name"] if existing else f"{sequence:03d}_资料")))
             else:
                 self.target.set("请选择项目目录，或选择父目录并填写项目名称。")
-            if mode == "last" and root and not root.is_dir():
-                self.set_status("上次项目目录不存在或不可访问，请重新定位或选择其他项目。", "warn")
+            if mode == "last" and root and not str(root).startswith(("\\\\", "//")):
+                try:
+                    if not root.is_dir():
+                        self.set_status("上次项目目录不存在或不可访问，请重新定位或选择其他项目。", "warn")
+                except OSError:
+                    self.set_status("上次项目目录不可访问，请重新定位或选择其他项目。", "warn")
         self.canonical_target.set(self.target.get())
         self.update_options()
 
@@ -541,13 +565,6 @@ class ResultDialog:
             self.package_output.set(value)
             self.update_options()
 
-    def export_package(self):
-        # Compatibility for scripted callers; all exports use the primary save flow.
-        self.ai_mode.set(True)
-        self.zip_enabled.set(self.package_kind.get() == "zip")
-        self.update_options()
-        self.confirm_save()
-
     def open_project_folder(self):
         mode = self.mode.get()
         if mode == "last" and self.last:
@@ -570,12 +587,15 @@ class ResultDialog:
             return False
 
     def preview(self):
-        if self.package_path and Path(self.package_path).exists():
-            os.startfile(self.package_path)
-        elif self.source.is_dir():
-            os.startfile(self.source)
-        else:
-            self.set_status("资料目录不存在，请检查项目是否已移动。", "error")
+        try:
+            if self.package_path and Path(self.package_path).exists():
+                os.startfile(self.package_path)
+            elif self.source.is_dir():
+                os.startfile(self.source)
+            else:
+                self.set_status("资料目录不存在，请检查项目是否已移动。", "error")
+        except OSError as exc:
+            self.set_status(f"无法打开资料目录：{exc}", "error")
 
     def run(self, kind, function):
         if self.busy:
@@ -758,6 +778,7 @@ class ResultDialog:
             self.set_status(text, "ok")
 
     def poll(self):
+        self._poll_after_id = None
         if not self.win.winfo_exists():
             return
         try:
@@ -773,8 +794,11 @@ class ResultDialog:
                 self.app.archiving_jobs.discard(self.job.get("jobdir"))
             self.set_status("界面更新失败，资料保留，可重新打开窗口：" + str(exc), "error")
         finally:
-            if self.win.winfo_exists():
-                self.win.after(80, self.poll)
+            try:
+                if self.win.winfo_exists():
+                    self._poll_after_id = self.win.after(80, self.poll)
+            except tk.TclError:
+                pass
 
     def drain_events(self):
         try:
@@ -833,7 +857,10 @@ class ResultDialog:
                 }
                 from .service import atomic_json
 
-                atomic_json(Path(self.job["jobdir"]) / "job.json", self.job)
+                try:
+                    atomic_json(Path(self.job["jobdir"]) / "job.json", self.job)
+                except OSError:
+                    pass
                 if self.app.job and self.app.job.get("jobdir") == self.job.get("jobdir"):
                     self.app.job = self.job
                 label = ("AI 资料包" if self.requested_options["ai"] else "完整资料") + (
@@ -842,12 +869,11 @@ class ResultDialog:
                 msg = label + "已保存并校验。" + ("项目原始批次和历史资料保持完整。" if self.project_id else "")
                 level = "ok"
                 try:
-                    self.app.service.settings.update(
+                    self.app.service.update_settings(
                         export_ai=self.requested_options["ai"],
                         export_zip=self.requested_options["zip"],
                         open_after_save=self.requested_options["open"],
                     )
-                    self.app.service.save_settings()
                 except Exception as exc:
                     msg += " 选项偏好未能保存：" + str(exc)
                     level = "warn"
@@ -871,17 +897,39 @@ class ResultDialog:
                     and self.polls < 6
                 ):
                     self.polls += 1
-                    self.win.after(
+                    self._sync_after_id = self.win.after(
                         10000,
                         lambda: self.sync(self.project_id) if self.win.winfo_exists() and not self.busy else None,
                     )
         except queue.Empty:
             pass
 
+    def _on_win_destroy(self, event):
+        if event.widget is not self.win:
+            return
+        for attr in ("_poll_after_id", "_sync_after_id"):
+            aid = getattr(self, attr, None)
+            if aid is not None:
+                try:
+                    self.win.after_cancel(aid)
+                except tk.TclError:
+                    pass
+                setattr(self, attr, None)
+
     def close(self):
         if self.busy:
             self.set_status("正在保存或等待回执，请稍候。资料会保留。", "warn")
         else:
+            for attr in ("_poll_after_id", "_sync_after_id"):
+                aid = getattr(self, attr, None)
+                if aid is not None:
+                    try:
+                        self.win.after_cancel(aid)
+                    except tk.TclError:
+                        pass
+                    setattr(self, attr, None)
+            if hasattr(self.app, "_active_result_dialogs") and self in self.app._active_result_dialogs:
+                self.app._active_result_dialogs.remove(self)
             self.win.destroy()
 
 
@@ -959,6 +1007,18 @@ class PendingDialog:
             self.send_btn.configure(text=f"确认发送所选 ({count} 批)", state="normal")
         else:
             self.send_btn.configure(text="请至少勾选 1 批", state="disabled")
+
+    def _on_win_destroy(self, event):
+        if event.widget is not self.win:
+            return
+        for attr in ("_poll_after_id", "_sync_after_id"):
+            aid = getattr(self, attr, None)
+            if aid is not None:
+                try:
+                    self.win.after_cancel(aid)
+                except tk.TclError:
+                    pass
+                setattr(self, attr, None)
 
     def close(self):
         self.win.grab_release()
@@ -1040,6 +1100,18 @@ class SettingsDialog:
         self.app.service.save_settings()
         self.app.note("扩展设置已保存。")
         self.close()
+
+    def _on_win_destroy(self, event):
+        if event.widget is not self.win:
+            return
+        for attr in ("_poll_after_id", "_sync_after_id"):
+            aid = getattr(self, attr, None)
+            if aid is not None:
+                try:
+                    self.win.after_cancel(aid)
+                except tk.TclError:
+                    pass
+                setattr(self, attr, None)
 
     def close(self):
         self.win.grab_release()

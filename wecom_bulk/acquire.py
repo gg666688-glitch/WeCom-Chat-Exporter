@@ -1,14 +1,12 @@
 """Conservative one-card acquisition. No message sending or process modification."""
 from __future__ import annotations
-from collections import Counter
-import hashlib
 from pathlib import Path
 import struct
 import threading
 import time
 import uuid
 
-from PIL import Image, ImageChops, ImageDraw, ImageOps
+from PIL import ImageOps
 import win32api
 import win32clipboard as clipboard
 import win32con
@@ -174,59 +172,15 @@ class ClipboardBackup:
         return True
 
 
-def bubble_box(image, point, scale=1.25):
-    """Locate a connected native bubble background; no dependence on private client data."""
-    x, y = map(round, point)
-    if not (image.width * .26 < x < image.width - 10 and 75 * scale < y < image.height - 100 * scale):
-        raise AcquisitionError("鼠标不在会话消息区域。")
-    rgb = image.convert("RGB")
-    patch = rgb.crop((max(0, x - 12), max(0, y - 12), x + 13, y + 13))
-    colors = Counter(patch.getdata())
-    choices = [(color, count) for color, count in colors.items() if min(color) > 160]
-    if not choices:
-        raise AcquisitionError("鼠标位置不是受支持的聊天记录卡片。")
-    color = max(choices, key=lambda pair: pair[1])[0]
-    difference = ImageChops.difference(rgb, Image.new("RGB", rgb.size, color))
-    channels = difference.split()
-    maximum = ImageChops.lighter(ImageChops.lighter(channels[0], channels[1]), channels[2])
-    mask = maximum.point(lambda value: 1 if value <= 1 else 0)
-    seeds = [(px, py) for py in range(max(0, y - 8), min(rgb.height, y + 9))
-             for px in range(max(0, x - 8), min(rgb.width, x + 9)) if mask.getpixel((px, py)) == 1]
-    if not seeds:
-        raise AcquisitionError("无法确认卡片边界。")
-    seed = min(seeds, key=lambda p: (p[0] - x) ** 2 + (p[1] - y) ** 2)
-    ImageDraw.floodfill(mask, seed, 2)
-    box = mask.point(lambda value: 255 if value == 2 else 0).getbbox()
-    if box is None:
-        raise AcquisitionError("无法确认卡片区域。")
-    left, top, right, bottom = box
-    width, height = right - left, bottom - top
-    if not (180 * scale <= width <= 440 * scale and 60 * scale <= height <= 230 * scale
-            and left <= x < right and top <= y < bottom and left > rgb.width * .26):
-        raise AcquisitionError("鼠标所指不是合并记录卡片的受支持布局。")
-    return box
-
-
-def recognize_card(image, point, ocr, scale=1.25):
-    box = bubble_box(image, point, scale)
-    crop = image.crop(box)
-    rows = ocr.read(crop, scale=3)
-    titles = [row for row in rows if "聊天记录" in compact(row["text"]) and row["y"] < 45 * scale]
-    if not titles:
-        raise AcquisitionError("卡片标题未明确识别为聊天记录；未复制任何消息。可改用手动复制入口。")
-    cutoff = max(row["bottom"] for row in titles)
-    previews = 0
-    for row in rows:
-        if row["y"] <= cutoff + 3:
-            continue
-        piece = ImageOps.grayscale(crop.crop((int(row["x"]), int(row["y"]), int(row["right"]) + 1, int(row["bottom"]) + 1)))
-        histogram = piece.histogram()
-        medium = sum(histogram[90:210])
-        if medium > 20 and sum(histogram[:80]) < medium * .35:
-            previews += 1
-    if previews < 2:
-        raise AcquisitionError("未确认聊天记录卡片的摘要布局；未复制任何消息。")
-    return {"box": box, "preview_lines": previews}
+def wait_modifiers_released(cancel=None, retries: int = 200):
+    """Wait until Ctrl/Alt/Shift are released so synthetic clicks are not modified."""
+    for _ in range(retries):
+        if cancel is not None and cancel.is_set():
+            raise AcquisitionError("已取消读取。")
+        if not any(win32api.GetAsyncKeyState(key) & 0x8000 for key in (win32con.VK_CONTROL, win32con.VK_MENU, win32con.VK_SHIFT)):
+            return
+        time.sleep(.01)
+    raise AcquisitionError("请松开快捷键后重试。")
 
 
 def target_now():
@@ -304,22 +258,32 @@ def _find_copy_row(picture, ocr, scale):
     return None, rows
 
 
+def _menu_click_point(menu_rect, picture_size, row) -> tuple[int, int]:
+    """Map OCR image coordinates to screen coordinates safely across mixed-DPI monitors."""
+    rect_w = menu_rect[2] - menu_rect[0]
+    rect_h = menu_rect[3] - menu_rect[1]
+    pic_w, pic_h = picture_size
+    if rect_w <= 0 or rect_h <= 0 or pic_w <= 0 or pic_h <= 0:
+        raise AcquisitionError("原生菜单尺寸异常，未执行点击。")
+    sx = rect_w / pic_w
+    sy = rect_h / pic_h
+    if not (0.25 <= sx <= 4.0 and 0.25 <= sy <= 4.0 and abs(sx - sy) <= 0.25):
+        raise AcquisitionError("原生菜单截图与窗口缩放比例不一致，未执行点击。")
+    cx = (row["x"] + row["right"]) / 2
+    cy = (row["y"] + row["bottom"]) / 2
+    return menu_rect[0] + round(cx * sx), menu_rect[1] + round(cy * sy)
+
+
 def hover_copy(target, ocr, cancel=None, home: Path | None = None):
     started = time.perf_counter()
     cancel = cancel or threading.Event()
     hwnd, point, rect = target["hwnd"], target["point"], tuple(target["rect"])
     import ctypes
-    scale = ctypes.windll.user32.GetDpiForWindow(hwnd) / 96 if win32gui.IsWindow(hwnd) else 1.0
+    raw_dpi = ctypes.windll.user32.GetDpiForWindow(hwnd) if win32gui.IsWindow(hwnd) else 96
+    scale = (raw_dpi / 96) if raw_dpi and raw_dpi > 0 else 1.0
     jitter_limit = max(16, round(18 * scale))
 
-    for _ in range(200):
-        if cancel.is_set():
-            raise AcquisitionError("已取消读取。")
-        if not any(win32api.GetAsyncKeyState(key) & 0x8000 for key in (win32con.VK_CONTROL, win32con.VK_MENU, win32con.VK_SHIFT)):
-            break
-        time.sleep(.01)
-    else:
-        raise AcquisitionError("请松开快捷键后重试。")
+    wait_modifiers_released(cancel=cancel, retries=200)
 
     if target.get("needs_activate") or win32gui.GetForegroundWindow() != hwnd:
         if not win32gui.IsWindow(hwnd) or win32gui.IsIconic(hwnd):
@@ -362,11 +326,14 @@ def hover_copy(target, ocr, cancel=None, home: Path | None = None):
             for _ in range(20):
                 menus = []
                 def visit(candidate, _):
-                    if (win32gui.IsWindowVisible(candidate) and win32gui.GetClassName(candidate) == "DuiMenuWnd"
-                            and win32process.GetWindowThreadProcessId(candidate)[1] == pid):
-                        owner = win32gui.GetWindow(candidate, win32con.GW_OWNER)
-                        if owner in (hwnd, 0) or win32gui.GetAncestor(owner, 2) == hwnd:
-                            menus.append(candidate)
+                    try:
+                        if (win32gui.IsWindowVisible(candidate) and win32gui.GetClassName(candidate) == "DuiMenuWnd"
+                                and win32process.GetWindowThreadProcessId(candidate)[1] == pid):
+                            owner = win32gui.GetWindow(candidate, win32con.GW_OWNER)
+                            if owner in (hwnd, 0) or win32gui.GetAncestor(owner, 2) == hwnd:
+                                menus.append(candidate)
+                    except Exception:
+                        return
                 win32gui.EnumWindows(visit, None)
                 if len(menus) == 1:
                     menu = menus[0]
@@ -397,7 +364,7 @@ def hover_copy(target, ocr, cancel=None, home: Path | None = None):
                 pass
             raise AcquisitionError("原生菜单中没有唯一的“复制”，未执行其他菜单操作。")
         menu_rect = win32gui.GetWindowRect(menu)
-        click_point = (menu_rect[0] + round((row["x"] + row["right"]) / 2), menu_rect[1] + round((row["y"] + row["bottom"]) / 2))
+        click_point = _menu_click_point(menu_rect, picture.size, row)
         if not win32gui.IsWindowVisible(menu) or win32gui.GetAncestor(win32gui.WindowFromPoint(click_point), 2) != menu:
             raise AcquisitionError("复制菜单已经变化，未向原窗口点击。")
         if clipboard.GetClipboardSequenceNumber() != before:
@@ -418,8 +385,12 @@ def hover_copy(target, ocr, cancel=None, home: Path | None = None):
                   "foreground_seconds": round(time.perf_counter() - started, 3), "acquisition_ocr_used": True, **recognized}
         return data, decoded, result
     finally:
-        if menu and win32gui.IsWindow(menu) and win32gui.IsWindowVisible(menu):
-            win32gui.PostMessage(menu, win32con.WM_CLOSE, 0, 0)
+        if menu:
+            try:
+                if win32gui.IsWindow(menu) and win32gui.IsWindowVisible(menu):
+                    win32gui.PostMessage(menu, win32con.WM_CLOSE, 0, 0)
+            except Exception:
+                pass
         try:
             restored = backup.restore()
         except Exception:

@@ -62,7 +62,7 @@ def clipboard_messages(data: bytes) -> list[bytes]:
         raise ValueError("Invalid clipboard item count")
     offset, result = header.end(), []
     for _ in range(count):
-        match = re.match(rb"(\d{1,9}) ", data[offset:offset + 12])
+        match = re.match(rb" ?(\d{1,9}) ", data[offset:offset + 13])
         if not match:
             raise ValueError("Missing clipboard message length")
         length = int(match[1])

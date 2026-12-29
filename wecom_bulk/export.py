@@ -58,6 +58,8 @@ def parse(card: bytes):
             if len(payloads) != 1:
                 raise ValueError("Record entry payload is not uniquely identified")
             payload = payloads[0]
+            if not isinstance(payload.value, bytes):
+                raise ValueError("Record entry payload is not length-delimited bytes")
             decoded = {"index": len(output) + 1, "path": path, "parent_path": prefix.rstrip(".") or None,
                        "local_index": local_index, "sender": sender, "sender_id": one(row, 1),
                        "sender_org": utf8(one(row, 14, b"")), "sender_name_source": "native_clipboard_field_11_not_necessarily_visible_nickname",
@@ -69,11 +71,12 @@ def parse(card: bytes):
             if payload.number == 101:
                 fragments = []
                 for element in data:
-                    if element.number != 1:
+                    if element.number != 1 or not isinstance(element.value, bytes):
                         continue
                     element_fields = fields(element.value)
                     kind = one(element_fields, 1)
-                    content = fields(one(element_fields, 2, b""))
+                    raw_content = one(element_fields, 2, b"")
+                    content = fields(raw_content) if isinstance(raw_content, bytes) else []
                     if kind in (0, 3):
                         piece = utf8(one(content, 1, b""))
                         fragments.append(piece if piece is not None else "[不可解码文本]")
@@ -115,53 +118,77 @@ def parse(card: bytes):
 def candidates(entry, mappings, account, *, cancel=None, imports=()):
     refs = list(strings(entry["payload"]))
     hashes = {value.lower() for value in refs if re.fullmatch(r"[0-9a-fA-F]{32}", value)}
+    cache_root = (account / "Cache").resolve()
     found = []
     for row in mappings:
         check(cancel)
-        if not any(row["key"] == value or (len(value) == 300 and row["key"].startswith(value))
-                   or (len(value) == 32 and value in row["key"]) for value in refs):
+        row_key = row.get("key")
+        row_file = row.get("file_name")
+        if not isinstance(row_key, str) or not isinstance(row_file, str) or not row_file:
             continue
-        path = Path(row["file_name"])
-        if not path.is_absolute():
-            folder = {1: "File", 2: "Image", 3: "Voice", 4: "Video"}.get(row["type"])
-            if not folder:
+        if not any(row_key == value or (len(value) == 300 and row_key.startswith(value))
+                   or (len(value) == 32 and value.lower() in hashes and value in row_key) for value in refs):
+            continue
+        try:
+            path = Path(row_file)
+            if not path.is_absolute():
+                folder = {1: "File", 2: "Image", 3: "Voice", 4: "Video"}.get(row.get("type"))
+                if not folder:
+                    continue
+                path = account / "Cache" / folder / path
+            path = path.resolve()
+            if not path.is_relative_to(cache_root) or not path.is_file():
                 continue
-            path = account / "Cache" / folder / path
-        path = path.resolve()
-        if not path.is_relative_to((account / "Cache").resolve()) or not path.is_file():
+            md5, sha = hashlib.md5(), hashlib.sha256()
+            total_bytes = 0
+            with path.open("rb") as stream:
+                while chunk := stream.read(1024 * 1024):
+                    check(cancel)
+                    md5.update(chunk)
+                    sha.update(chunk)
+                    total_bytes += len(chunk)
+        except OSError:
             continue
-        md5, sha = hashlib.md5(), hashlib.sha256()
-        with path.open("rb") as stream:
-            while chunk := stream.read(1024 * 1024):
-                check(cancel)
-                md5.update(chunk)
-                sha.update(chunk)
         digest = md5.hexdigest()
-        variant = "thumb" if row["key"].endswith("_thumb") else ("compress" if row["key"].endswith("_compress") else "exact")
-        info = {"path": path, "type": row["type"], "variant": variant, "bytes": path.stat().st_size,
+        variant = "thumb" if row_key.endswith("_thumb") else ("compress" if row_key.endswith("_compress") else "exact")
+        info = {"path": path, "type": row["type"], "variant": variant, "bytes": total_bytes,
                 "md5_matches_copied_reference": digest in hashes, "md5": digest, "sha256": sha.hexdigest(), "pixels": 0}
         if path.suffix.lower() in (".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"):
             try:
                 with Image.open(path) as image:
                     info["pixels"] = image.width * image.height
                     info["dimensions"] = list(image.size)
-            except OSError:
+            except (OSError, ValueError, Image.DecompressionBombError):
                 continue
         found.append(info)
     for source in imports:
         check(cancel)
-        path = Path(source)
-        if not path.is_file() or path.stat().st_size != entry.get("expected_size"):
+        try:
+            path = Path(source)
+            if not path.is_file() or path.stat().st_size != entry.get("expected_size"):
+                continue
+            md5, sha = hashlib.md5(), hashlib.sha256()
+            total_bytes = 0
+            with path.open("rb") as stream:
+                while chunk := stream.read(1024 * 1024):
+                    check(cancel)
+                    md5.update(chunk)
+                    sha.update(chunk)
+                    total_bytes += len(chunk)
+        except OSError:
             continue
-        md5, sha = hashlib.md5(), hashlib.sha256()
-        with path.open("rb") as stream:
-            while chunk := stream.read(1024 * 1024):
-                check(cancel)
-                md5.update(chunk)
-                sha.update(chunk)
-        if md5.hexdigest() in hashes:
-            found.append({"path": path, "type": 0, "variant": "user_selected_original", "bytes": path.stat().st_size,
-                          "md5_matches_copied_reference": True, "md5": md5.hexdigest(), "sha256": sha.hexdigest(), "pixels": 0})
+        digest = md5.hexdigest()
+        if digest in hashes:
+            info = {"path": path, "type": 0, "variant": "user_selected_original", "bytes": total_bytes,
+                    "md5_matches_copied_reference": True, "md5": digest, "sha256": sha.hexdigest(), "pixels": 0}
+            if path.suffix.lower() in (".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"):
+                try:
+                    with Image.open(path) as image:
+                        info["pixels"] = image.width * image.height
+                        info["dimensions"] = list(image.size)
+                except (OSError, ValueError, Image.DecompressionBombError):
+                    pass
+            found.append(info)
     return found
 
 
@@ -182,7 +209,7 @@ def _save(archive, selected, asset, mid, cancel):
     path = selected["path"]
     folder = "images" if asset.kind == "image" else "attachments"
     target = archive.root / folder / (safe_name(mid, limit=30) + "_" + selected["sha256"][:12] + "_" + safe_name(path.name, limit=60))
-    temporary = target.with_suffix(target.suffix + ".part")
+    temporary = target.with_name(target.name + "." + os.urandom(4).hex() + ".part")
     try:
         # Archived copies may legitimately omit empty asset directories.
         target.parent.mkdir(parents=True, exist_ok=True)

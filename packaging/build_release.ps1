@@ -7,7 +7,7 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$Version = "1.0.0",
+    [string]$Version = "",
     [string]$BuildRoot = "",
     [string]$PythonVersion = "3.12",
     [string]$IsccPath = "",
@@ -17,6 +17,14 @@ param(
 $ErrorActionPreference = "Stop"
 
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
+if (-not $Version) {
+    $initPy = Get-Content -Raw -Encoding UTF8 (Join-Path $RepoRoot "wecom_bulk\__init__.py")
+    if ($initPy -match 'APP_VERSION\s*=\s*["'']([^"'']+)["'']') {
+        $Version = $Matches[1].Trim()
+    } else {
+        throw "无法从 wecom_bulk/__init__.py 读取 APP_VERSION，请显式传入 -Version。"
+    }
+}
 if (-not $BuildRoot) {
     $BuildRoot = if (Test-Path "D:\") { "D:\WeComDesk-Build" } else { Join-Path $env:TEMP "WeComDesk-Build" }
 }
